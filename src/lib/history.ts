@@ -120,6 +120,17 @@ export function getHistoryEntries(): HistoryEntry[] {
   return readAll();
 }
 
+/** Permanently removes a single entry (matched by savedAt + kind), leaving the rest intact. */
+export function deleteHistoryEntry(savedAt: number, kind: HistoryEntry["kind"]): void {
+  if (typeof window === "undefined") return;
+  try {
+    const remaining = readAll().filter((e) => !(e.savedAt === savedAt && e.kind === kind));
+    window.localStorage.setItem(HISTORY_KEY, JSON.stringify(remaining));
+  } catch {
+    // ignore
+  }
+}
+
 /** Clears the whole log, or only entries of one kind (leaving the other kind's log intact). */
 export function clearHistory(kind?: HistoryEntry["kind"]): void {
   if (typeof window === "undefined") return;
