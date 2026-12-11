@@ -1,14 +1,9 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Nav } from "@/components/Nav";
-import { ActivitySummary } from "@/components/ActivitySummary";
-import { savePersisted, loadPersisted, clearPersisted } from "@/lib/persist";
-import { logHistoryEntry, type HistoryEntry } from "@/lib/history";
+import { logHistoryEntry, getHistoryEntries, deleteHistoryEntry, type HistoryEntry } from "@/lib/history";
 import { isValidCaptionsResult as isValidCaptionsResultShape } from "@/lib/resultShapes";
-import { REELS_RESULT_KEY } from "@/lib/storageKeys";
-
-const STORAGE_KEY = REELS_RESULT_KEY;
 
 interface CaptionsResult {
   clipTopic: string;
@@ -22,20 +17,23 @@ interface CaptionsResult {
  * Guards against a stale localStorage entry saved by an older version of the app
  * that predates a schema change — rendering an incompatible shape could throw and
  * crash the page. If the cached shape doesn't match what the current UI expects,
- * treat it as if nothing was saved rather than risk a crash.
+ * treat it as unreopenable rather than risk a crash.
  */
 function isValidCaptionsResult(data: unknown): data is CaptionsResult {
   return isValidCaptionsResultShape(data);
 }
 
-function loadValidCaptionsResult() {
-  const saved = loadPersisted<CaptionsResult>(STORAGE_KEY);
-  if (!saved) return null;
-  if (!isValidCaptionsResult(saved.data)) {
-    clearPersisted(STORAGE_KEY);
-    return null;
-  }
-  return saved;
+function getReelEntries(): HistoryEntry[] {
+  return getHistoryEntries().filter((e) => e.kind === "reel");
+}
+
+function formatSavedAt(ms: number): string {
+  return new Date(ms).toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
 }
 
 function CopyButton({ text }: { text: string }) {
@@ -66,37 +64,76 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
 const inputClass =
   "w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 transition focus:border-brand";
 
+function TrashIcon() {
+  return (
+    <svg viewBox="0 0 20 20" fill="none" className="h-4 w-4">
+      <path
+        d="M4 6h12M8 6V4.5A1.5 1.5 0 0 1 9.5 3h1A1.5 1.5 0 0 1 12 4.5V6m2 0 -.6 9.2a1.5 1.5 0 0 1-1.5 1.4H6.1a1.5 1.5 0 0 1-1.5-1.4L4 6h12Z"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function ChevronIcon({ expanded }: { expanded: boolean }) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      className={`h-4 w-4 shrink-0 text-slate-400 transition-transform ${expanded ? "rotate-180" : ""}`}
+    >
+      <path d="M5 7.5 10 12.5 15 7.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
 export default function ReelsPage() {
   const [transcript, setTranscript] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<CaptionsResult | null>(() => loadValidCaptionsResult()?.data ?? null);
-  const [restoredAt, setRestoredAt] = useState<number | null>(
-    () => loadValidCaptionsResult()?.savedAt ?? null,
+  const [entries, setEntries] = useState<HistoryEntry[]>(() => getReelEntries());
+  const [expandedSavedAt, setExpandedSavedAt] = useState<number | null>(
+    () => getReelEntries()[0]?.savedAt ?? null,
   );
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    // A generation in another tab writes to localStorage but doesn't touch this
+    // tab's React state — re-read whenever that happens, or whenever this tab
+    // regains focus (covers cached/backgrounded tabs missing the storage event).
+    // Deliberately leaves expandedSavedAt alone here so it doesn't clobber whatever
+    // the user has manually expanded/collapsed.
+    function refresh() {
+      setEntries(getReelEntries());
+    }
+    window.addEventListener("storage", refresh);
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.removeEventListener("storage", refresh);
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, []);
 
   function clearInputs() {
     setTranscript("");
     if (fileInputRef.current) fileInputRef.current.value = "";
   }
 
-  function startNew() {
-    setResult(null);
-    setRestoredAt(null);
-    clearInputs();
-    clearPersisted(STORAGE_KEY);
+  function toggleEntry(savedAt: number) {
+    setExpandedSavedAt((prev) => (prev === savedAt ? null : savedAt));
   }
 
-  function handleSelectHistory(entry: HistoryEntry) {
-    if (!isValidCaptionsResult(entry.content)) return;
-    setResult(entry.content);
-    setRestoredAt(entry.savedAt);
-    savePersisted(STORAGE_KEY, entry.content);
-    clearInputs();
-    setError(null);
-    window.scrollTo({ top: 0, behavior: "smooth" });
+  function deleteEntry(savedAt: number) {
+    deleteHistoryEntry(savedAt, "reel");
+    const updated = getReelEntries();
+    setEntries(updated);
+    setExpandedSavedAt((prev) => (prev === savedAt ? updated[0]?.savedAt ?? null : prev));
   }
 
   async function handleFile(e: React.ChangeEvent<HTMLInputElement>) {
@@ -109,8 +146,6 @@ export default function ReelsPage() {
   async function handleSubmit() {
     setLoading(true);
     setError(null);
-    setResult(null);
-    setRestoredAt(null);
     try {
       const res = await fetch("/api/captions", {
         method: "POST",
@@ -119,8 +154,6 @@ export default function ReelsPage() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Generation failed");
-      setResult(data);
-      savePersisted(STORAGE_KEY, data);
       logHistoryEntry({
         kind: "reel",
         topic: data.clipTopic,
@@ -132,6 +165,9 @@ export default function ReelsPage() {
         },
         content: data,
       });
+      const updated = getReelEntries();
+      setEntries(updated);
+      setExpandedSavedAt(updated[0]?.savedAt ?? null);
       clearInputs();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Something went wrong");
@@ -139,8 +175,6 @@ export default function ReelsPage() {
       setLoading(false);
     }
   }
-
-  const hashtagsText = result ? result.hashtags.map((h) => `#${h}`).join(" ") : "";
 
   return (
     <div className="flex flex-1 flex-col">
@@ -198,85 +232,104 @@ export default function ReelsPage() {
           ) : null}
         </div>
 
-        {result ? (
-          <div className="mt-8 space-y-5">
-            {restoredAt ? (
-              <div className="animate-fade-in flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-500">
-                <span>
-                  Showing your last generated captions (saved{" "}
-                  {new Date(restoredAt).toLocaleString(undefined, {
-                    month: "short",
-                    day: "numeric",
-                    hour: "numeric",
-                    minute: "2-digit",
-                  })}
-                  ) — kept in your browser so switching tabs doesn&apos;t lose it or cost another generation.
-                </span>
-                <button onClick={startNew} className="shrink-0 font-medium text-brand hover:underline">
-                  Start new
-                </button>
-              </div>
-            ) : null}
-
-            <div className="animate-fade-up rounded-2xl border border-brand/20 bg-brand/5 px-6 py-5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-lg font-bold text-slate-900">
-                  {result.clipTopic}
-                  {result.guestName ? (
-                    <span className="ml-2 font-normal text-slate-500">
-                      with {result.guestName}
-                      {result.guestCompany ? `, ${result.guestCompany}` : ""}
-                    </span>
-                  ) : null}
-                </h2>
-                {!restoredAt ? (
-                  <button onClick={startNew} className="shrink-0 text-xs font-medium text-brand hover:underline">
-                    Start new
-                  </button>
-                ) : null}
-              </div>
-              <div className="mt-4 flex flex-wrap gap-2">
-                <div className="flex items-center gap-1.5 rounded-full border border-brand/20 bg-white px-3 py-1 text-xs font-medium text-slate-700">
-                  <span className="font-bold text-brand">{result.captionVariants.length}</span>
-                  caption options
-                </div>
-                <div className="flex items-center gap-1.5 rounded-full border border-brand/20 bg-white px-3 py-1 text-xs font-medium text-slate-700">
-                  <span className="font-bold text-brand">{result.hashtags.length}</span>
-                  hashtags
-                </div>
-              </div>
+        {entries.length > 0 ? (
+          <div className="mt-8 space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-bold text-slate-900">
+                Generated captions <span className="text-slate-400">({entries.length})</span>
+              </h2>
+              <p className="text-xs text-slate-500">Kept on this device — click one to expand or collapse it.</p>
             </div>
 
-            {result.captionVariants.map((v, i) => (
-              <section
-                key={i}
-                className="animate-fade-up rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"
-                style={{ animationDelay: `${(i + 1) * 60}ms` }}
-              >
-                <div className="flex items-center justify-between">
-                  <h3 className="text-xs font-semibold uppercase tracking-wide text-brand">{v.style}</h3>
-                  <CopyButton text={`${v.caption}\n\n${hashtagsText}`} />
-                </div>
-                <pre className="mt-3 whitespace-pre-wrap font-sans text-sm leading-relaxed text-slate-700">
-                  {v.caption}
-                </pre>
-              </section>
-            ))}
+            {entries.map((entry, i) => {
+              const expanded = entry.savedAt === expandedSavedAt;
+              const reusable = isValidCaptionsResult(entry.content);
+              const result = reusable ? (entry.content as CaptionsResult) : null;
+              const hashtagsText = result ? result.hashtags.map((h) => `#${h}`).join(" ") : "";
 
-            <section
-              className="animate-fade-up rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"
-              style={{ animationDelay: `${(result.captionVariants.length + 1) * 60}ms` }}
-            >
-              <div className="flex items-center justify-between">
-                <h3 className="text-xs font-semibold uppercase tracking-wide text-brand">Hashtags</h3>
-                <CopyButton text={hashtagsText} />
-              </div>
-              <p className="mt-3 text-sm leading-relaxed text-slate-700">{hashtagsText}</p>
-            </section>
+              return (
+                <div
+                  key={entry.savedAt}
+                  className="animate-fade-up overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm"
+                  style={{ animationDelay: `${Math.min(i, 5) * 40}ms` }}
+                >
+                  <div className="flex w-full items-center gap-3 px-6 py-4">
+                    <button
+                      onClick={() => toggleEntry(entry.savedAt)}
+                      disabled={!reusable}
+                      className={`flex min-w-0 flex-1 items-center justify-between gap-4 text-left ${
+                        reusable ? "cursor-pointer" : "cursor-default"
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <h3 className="truncate text-base font-bold text-slate-900">{entry.topic}</h3>
+                        <p className="mt-0.5 truncate text-xs text-slate-500">
+                          {entry.guestName ? `${entry.guestName} · ` : ""}
+                          {formatSavedAt(entry.savedAt)}
+                          {!reusable ? " · no longer reopenable" : ""}
+                        </p>
+                      </div>
+                      {reusable ? <ChevronIcon expanded={expanded} /> : null}
+                    </button>
+                    <button
+                      onClick={() => deleteEntry(entry.savedAt)}
+                      title="Delete this entry"
+                      className="shrink-0 rounded-md p-2 text-slate-400 transition hover:bg-red-50 hover:text-red-600"
+                    >
+                      <TrashIcon />
+                    </button>
+                  </div>
+
+                  {expanded && result ? (
+                    <div className="animate-fade-in space-y-4 border-t border-slate-100 px-6 py-6">
+                      <div className="rounded-2xl border border-brand/20 bg-brand/5 px-5 py-4">
+                        <h4 className="text-base font-bold text-slate-900">
+                          {result.clipTopic}
+                          {result.guestName ? (
+                            <span className="ml-2 font-normal text-slate-500">
+                              with {result.guestName}
+                              {result.guestCompany ? `, ${result.guestCompany}` : ""}
+                            </span>
+                          ) : null}
+                        </h4>
+                        <div className="mt-3 flex flex-wrap gap-2">
+                          <div className="flex items-center gap-1.5 rounded-full border border-brand/20 bg-white px-3 py-1 text-xs font-medium text-slate-700">
+                            <span className="font-bold text-brand">{result.captionVariants.length}</span>
+                            caption options
+                          </div>
+                          <div className="flex items-center gap-1.5 rounded-full border border-brand/20 bg-white px-3 py-1 text-xs font-medium text-slate-700">
+                            <span className="font-bold text-brand">{result.hashtags.length}</span>
+                            hashtags
+                          </div>
+                        </div>
+                      </div>
+
+                      {result.captionVariants.map((v, vi) => (
+                        <section key={vi} className="rounded-xl border border-slate-200 bg-white p-5">
+                          <div className="flex items-center justify-between">
+                            <h5 className="text-xs font-semibold uppercase tracking-wide text-brand">{v.style}</h5>
+                            <CopyButton text={`${v.caption}\n\n${hashtagsText}`} />
+                          </div>
+                          <pre className="mt-3 whitespace-pre-wrap font-sans text-sm leading-relaxed text-slate-700">
+                            {v.caption}
+                          </pre>
+                        </section>
+                      ))}
+
+                      <section className="rounded-xl border border-slate-200 bg-white p-5">
+                        <div className="flex items-center justify-between">
+                          <h5 className="text-xs font-semibold uppercase tracking-wide text-brand">Hashtags</h5>
+                          <CopyButton text={hashtagsText} />
+                        </div>
+                        <p className="mt-3 text-sm leading-relaxed text-slate-700">{hashtagsText}</p>
+                      </section>
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
           </div>
         ) : null}
-
-        <ActivitySummary filterKind="reel" onSelect={handleSelectHistory} />
       </main>
     </div>
   );
